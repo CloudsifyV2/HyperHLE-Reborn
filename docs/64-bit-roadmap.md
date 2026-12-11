@@ -83,11 +83,23 @@ yet connected to anything else.
   resolution. The loader runs it after mapping and exposes the binds on
   `MachO64`. Unit-tested on synthetic blobs and end-to-end through the
   loader. arm64e (pointer authentication) is rejected for now.
-- Next: resolve each collected bind to a host-function stub. This needs the
-  64-bit analogue of `dyld.rs`'s host-call dispatch: a 64-bit `GuestFunction`
-  and an A64 `SVC`-based trampoline (`Cpu64` already surfaces `SVC`). Then
-  the classic `LC_DYLD_INFO` rebase/bind opcodes for older 64-bit binaries,
-  and `LC_DYLD_EXPORTS_TRIE`. ASLR slide is plumbed through but passed as 0.
+- Done: host-call dispatch and bind resolution. `src/dyld64.rs` gives each
+  imported symbol a one-instruction guest stub (`SVC #n`) and resolves a
+  bind by writing that stub's address into its pointer slot; calling through
+  the import traps, the run loop invokes the Rust implementation (AArch64
+  ABI: args in X0-X7, result in X0) and returns to the caller (PC <- X30).
+  `src/libc64.rs` provides a small, general libc subset (exit, strlen,
+  memcpy/memset, malloc/calloc/free, write, putchar, abs). `src/run64.rs`
+  ties it together — load, relocate, bind, set up a stack, run the entry
+  point to exit — and is wired to a developer CLI flag, `--run64 PATH`,
+  that runs an arm64 Mach-O headlessly and prints its exit status. A real
+  arm64 program that calls libc through the GOT now runs end to end; see
+  `dev-scripts/gen-arm64-sample.py` for a sample generator.
+- Next: the classic `LC_DYLD_INFO` rebase/bind opcodes for older 64-bit
+  binaries, and `LC_DYLD_EXPORTS_TRIE`. ASLR slide is plumbed through but
+  passed as 0. A full argument/return ABI marshaller (the 64-bit analogue of
+  `CallFromGuest`) will replace the direct register access host functions use
+  now, once more than the libc subset is needed.
 - Next: system frameworks live in the dyld shared cache, not as standalone
   dylibs; decide between HLE stubs (as today) and cache parsing.
 
@@ -96,6 +108,10 @@ yet connected to anything else.
 - 64-bit `objc_class`/`objc_object` layout, `isa` masking, tagged pointers,
   non-fragile ivars (ivar-offset variables), and the relative/"small" method
   list format.
+- This, plus the frameworks below, is the bulk of the remaining work: it is
+  what stands between "an arm64 C program runs" (done) and "an arm64 iOS app
+  launches". A real app's entry point calls straight into UIKit/Foundation
+  through the Objective-C message send, none of which exists for 64-bit yet.
 
 ### Phase 5 — Frameworks (64-bit ABI)
 

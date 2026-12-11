@@ -48,6 +48,7 @@ mod gdb;
 mod gles;
 mod image;
 mod libc;
+pub mod libc64;
 mod mach_o;
 pub mod mach_o64;
 mod matrix;
@@ -58,6 +59,7 @@ mod options;
 mod paths;
 mod perf_hints;
 mod property_list;
+pub mod run64;
 mod runtime_profile;
 mod stack;
 mod guest_clock;
@@ -285,6 +287,12 @@ Special options:
 
     --info
         Print basic information about the app bundle without running the app.
+
+    --run64 PATH
+        Developer tool: load a 64-bit (arm64) Mach-O executable and run its
+        entry point headlessly on the experimental 64-bit core, then print its
+        exit status. Only imports covered by the built-in libc subset resolve;
+        this does not run full iOS apps yet. See docs/64-bit-roadmap.md.
 ";
 /// Run a guest session, keeping its termination separate from emulator errors.
 /// `None` denotes a host-only operation or a return without guest termination.
@@ -300,6 +308,24 @@ pub fn main<T: Iterator<Item = String>>(args: T) -> Result<Option<GuestTerminati
         }
     }
     let original_args: Vec<String> = args.collect();
+
+    // Developer tool: run a 64-bit arm64 executable headlessly on the
+    // experimental 64-bit core. Handled here, before the normal session flow,
+    // so it stays fully isolated from it. See `src/run64.rs`.
+    if let Some(i) = original_args.iter().position(|a| a == "--run64") {
+        let Some(path) = original_args.get(i + 1) else {
+            return Err("--run64 requires a path to an arm64 Mach-O executable".to_string());
+        };
+        let bytes = std::fs::read(path).map_err(|e| format!("Could not read {path:?}: {e}"))?;
+        match run64::run_executable(&bytes) {
+            Ok(status) => {
+                echo!("Program exited with status {}.", status);
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("Could not run {path:?}: {e:?}")),
+        }
+    }
+
     let program = original_args.first().cloned().unwrap_or_default();
     let mut next_args = original_args;
     let mut returning_to_picker = false;

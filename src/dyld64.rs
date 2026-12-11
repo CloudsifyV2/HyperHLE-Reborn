@@ -21,7 +21,9 @@
 //! - dyld `dyld3/MachOLoaded.cpp` (`forEachFixupInSegmentChain`,
 //!   `fixupChain64`): rebase/bind decoding and the 4-byte `next` stride.
 
+use crate::cpu64::{A64StopReason, Cpu64};
 use crate::mem64::{Mem64, MemError, VAddr64};
+use std::collections::HashMap;
 
 /// Pointer format: arm64e, with pointer authentication (unsupported here).
 pub const DYLD_CHAINED_PTR_ARM64E: u16 = 1;
@@ -331,6 +333,205 @@ fn walk_chain(
         loc = loc.wrapping_add(next * 4);
     }
     Err(FixupError::ChainTooLong)
+}
+
+// ---------------------------------------------------------------------------
+// Host-call dispatch
+//
+// This is the 64-bit analogue of `dyld.rs`'s host-function linking. Each
+// imported symbol we implement in Rust is given a one-instruction guest stub
+// (`SVC #n`). A bind's pointer slot is set to the stub's address, so when the
+// guest calls through the import it traps with that SVC number; the run loop
+// looks up the Rust function, invokes it (AArch64 ABI: integer/pointer
+// arguments in X0-X7, result in X0), then returns to the caller by setting PC
+// to the link register (X30). This keeps the mechanism tiny and is enough to
+// run a real image's entry code that calls into libc; it is not yet the full
+// framework surface.
+// ---------------------------------------------------------------------------
+
+/// What a host function asks the run loop to do when it returns.
+pub enum HostResult {
+    /// Return to the caller (PC <- X30) and keep running.
+    Continue,
+    /// Stop the program with this status code (e.g. from `exit`).
+    Exit(i32),
+}
+
+/// A host implementation of an imported symbol. It reads arguments from and
+/// writes results to `cpu` (per the AArch64 calling convention) and may touch
+/// guest memory.
+pub type HostFn64 = fn(&mut Cpu64, &mut Mem64) -> Result<HostResult, MemError>;
+
+/// SVC number for the special routine that returns control to the host, used
+/// as the initial link register so a returning `main` stops the run loop.
+const SVC_RETURN_TO_HOST: u32 = 0;
+/// Host-function SVC numbers start here; `SVC #(FUNCTIONS_BASE + i)` invokes
+/// the i-th registered function.
+const SVC_FUNCTIONS_BASE: u32 = 1;
+
+/// Why [`run_until_exit`] stopped without a clean program exit.
+#[derive(Debug)]
+pub enum RunError {
+    /// A guest memory access faulted at this address.
+    Mem(MemError),
+    /// The guest executed an undefined instruction at this address.
+    UndefinedInstruction(VAddr64),
+    /// The guest hit a breakpoint at this address.
+    Breakpoint(VAddr64),
+    /// The guest trapped with an SVC number that is not linked.
+    StraySvc(u32),
+    /// The CPU stopped without an SVC (e.g. ran out of instructions without
+    /// reaching the return-to-host routine).
+    DidNotExit,
+}
+
+impl From<MemError> for RunError {
+    fn from(e: MemError) -> RunError {
+        RunError::Mem(e)
+    }
+}
+
+/// The 64-bit dynamic linker: owns the registered host functions and the guest
+/// stub page their imports resolve to.
+pub struct Dyld64 {
+    host_functions: Vec<(&'static str, HostFn64)>,
+    indices: HashMap<&'static str, usize>,
+    /// Base of the guest stub page. Stub for function `i` is at
+    /// `stub_base + 4 * (SVC_FUNCTIONS_BASE + i)`; the return-to-host routine
+    /// is the `SVC #0` at `stub_base`.
+    stub_base: VAddr64,
+}
+
+impl Dyld64 {
+    /// Maximum number of host functions the single stub page can hold.
+    const MAX_FUNCTIONS: usize = (crate::mem64::PAGE_SIZE as usize) / 4 - 1;
+
+    /// Create a linker, allocating and initialising its stub page in `mem`.
+    pub fn new(mem: &mut Mem64) -> Dyld64 {
+        let stub_base = mem.alloc(crate::mem64::PAGE_SIZE);
+        // The return-to-host routine: a returning `main` lands here.
+        mem.write_u32(stub_base, encode_a64_svc(SVC_RETURN_TO_HOST))
+            .expect("stub page is mapped");
+        Dyld64 {
+            host_functions: Vec::new(),
+            indices: HashMap::new(),
+            stub_base,
+        }
+    }
+
+    /// Register a host implementation for an imported symbol, writing its stub.
+    pub fn register(&mut self, mem: &mut Mem64, symbol: &'static str, f: HostFn64) {
+        if self.indices.contains_key(symbol) {
+            return;
+        }
+        let index = self.host_functions.len();
+        assert!(index < Self::MAX_FUNCTIONS, "too many host functions");
+        self.host_functions.push((symbol, f));
+        self.indices.insert(symbol, index);
+        let svc = SVC_FUNCTIONS_BASE + index as u32;
+        mem.write_u32(self.stub_addr(index), encode_a64_svc(svc))
+            .expect("stub page is mapped");
+    }
+
+    /// Register every host function in `table`.
+    pub fn register_all(&mut self, mem: &mut Mem64, table: &[(&'static str, HostFn64)]) {
+        for &(symbol, f) in table {
+            self.register(mem, symbol, f);
+        }
+    }
+
+    /// The guest address a returning `main` should be sent to: use it as the
+    /// initial link register (X30) before running the entry point.
+    pub fn return_to_host_addr(&self) -> VAddr64 {
+        self.stub_base
+    }
+
+    fn stub_addr(&self, index: usize) -> VAddr64 {
+        self.stub_base + 4 * (SVC_FUNCTIONS_BASE as u64 + index as u64)
+    }
+
+    /// Resolve chained-fixup binds by writing each implemented symbol's stub
+    /// address into its pointer slot. Returns the names of binds left
+    /// unresolved (no host implementation); their slots keep the null
+    /// placeholder, so calling through one faults instead of misbehaving.
+    pub fn resolve_binds(
+        &self,
+        mem: &mut Mem64,
+        binds: &[ChainedBind],
+    ) -> Result<Vec<String>, MemError> {
+        let mut unresolved = Vec::new();
+        for bind in binds {
+            if let Some(&index) = self.indices.get(bind.symbol.as_str()) {
+                mem.write_u64(bind.address, self.stub_addr(index))?;
+            } else {
+                unresolved.push(bind.symbol.clone());
+            }
+        }
+        Ok(unresolved)
+    }
+
+    /// The host function for an SVC number, if it is a linked function.
+    fn function_for_svc(&self, svc: u32) -> Option<HostFn64> {
+        svc.checked_sub(SVC_FUNCTIONS_BASE)
+            .and_then(|i| self.host_functions.get(i as usize))
+            .map(|&(_, f)| f)
+    }
+}
+
+impl Default for Dyld64 {
+    fn default() -> Dyld64 {
+        // A linker with no stub page; `new` is preferred when a `Mem64` exists.
+        Dyld64 {
+            host_functions: Vec::new(),
+            indices: HashMap::new(),
+            stub_base: 0,
+        }
+    }
+}
+
+/// `SVC #imm` (A64): `0xD4000001 | (imm << 5)`.
+fn encode_a64_svc(imm: u32) -> u32 {
+    0xD400_0001 | (imm << 5)
+}
+
+/// Run the guest from `cpu`'s current PC until it exits (a returning `main` or
+/// an `exit`-style host call), dispatching host-function SVC traps along the
+/// way. Returns the program's status code.
+///
+/// The caller must have set the entry PC and, for a C `main`, the initial link
+/// register to [`Dyld64::return_to_host_addr`].
+pub fn run_until_exit(cpu: &mut Cpu64, mem: &mut Mem64, dyld: &Dyld64) -> Result<i32, RunError> {
+    // Generous per-slice budget; the loop re-enters after every host call.
+    const TICKS: u64 = 100_000_000;
+    loop {
+        let (reason, _) = cpu.run(mem, TICKS);
+        match reason {
+            A64StopReason::Svc(SVC_RETURN_TO_HOST) => {
+                // `main` returned; its status is in W0.
+                return Ok(cpu.reg(0) as u32 as i32);
+            }
+            A64StopReason::Svc(svc) => {
+                let f = dyld.function_for_svc(svc).ok_or(RunError::StraySvc(svc))?;
+                match f(cpu, mem)? {
+                    HostResult::Continue => {
+                        // Return to the caller: PC <- X30 (the link register).
+                        cpu.set_pc(cpu.reg(30));
+                    }
+                    HostResult::Exit(status) => return Ok(status),
+                }
+            }
+            A64StopReason::MemoryAbort => {
+                return Err(RunError::Mem(MemError::Unmapped(cpu.last_exception_pc())));
+            }
+            A64StopReason::UndefinedInstruction => {
+                return Err(RunError::UndefinedInstruction(cpu.last_exception_pc()));
+            }
+            A64StopReason::Breakpoint => {
+                return Err(RunError::Breakpoint(cpu.last_exception_pc()));
+            }
+            A64StopReason::DoneOrStep => return Err(RunError::DidNotExit),
+        }
+    }
 }
 
 /// Build a minimal chained-fixups blob describing one segment, one page, and
