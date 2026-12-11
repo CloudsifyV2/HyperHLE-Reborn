@@ -43,15 +43,25 @@ The codebase is built around 32-bit assumptions:
 The A64 core runs today against a flat, identity-mapped guest region and is not
 yet connected to anything else.
 
-### Phase 2 — 64-bit address space and memory
+### Phase 2 — 64-bit address space and memory (done: core wiring)
 
-- Introduce a 64-bit guest address width without flipping the global
-  `GuestUSize` under the 32-bit path. Likely a generic width parameter (e.g.
-  `Ptr<T, const MUT, A = u32>`) or a parallel 64-bit pointer type, so 32-bit
-  code is unchanged.
-- A `Mem`-equivalent for the 64-bit address space, with a dynarmic page table
-  and fastmem so A64 accesses do not pay an FFI crossing each.
-- Wire `Cpu64`'s memory callbacks into that `Mem` instead of the flat buffer.
+- `src/mem64.rs`: `Mem64`, a sparse 64-bit guest address space. Regions are
+  mapped on demand (`map`, `alloc`), backed by host pages only where used, with
+  a guarded null region at the bottom so a guest NULL dereference faults. Typed
+  and byte read/write, page-straddling handled.
+- `src/cpu64.rs`: the safe `Cpu64` (moved here from the wrapper crate, matching
+  how `Cpu` lives in `src/cpu.rs`) plus the `touchHLE_cpu64_*` memory callbacks.
+  `Cpu64::run`/`step` take a `&mut Mem64`; the C++ A64 wrapper routes every
+  guest access through those callbacks, exactly as the 32-bit core calls into
+  `Mem`. Unit tests execute real A64 code against `Mem64` (arithmetic, loads and
+  stores, a loop, a subroutine call, stack use, undefined-instruction and
+  unmapped-access faults).
+
+  Still to do in this phase as a performance follow-up: a dynarmic page table +
+  fastmem so A64 accesses don't each cross the FFI boundary (the 32-bit path
+  gained this later too — correctness first). And, when the loader needs it, a
+  generic guest-pointer width so `abi`/`Ptr` can describe 64-bit pointers
+  without flipping the 32-bit `GuestUSize`.
 
 ### Phase 3 — Mach-O loader and dyld
 

@@ -707,19 +707,37 @@ std::int32_t touchHLE_DynarmicWrapper_run_or_step(DynarmicWrapper *cpu,
 // iOS 7 and later ships an arm64 slice, and from iOS 11 onward that is the
 // only slice. Running those binaries is a ground-up effort that spans the
 // Mach-O loader, the Objective-C runtime, a 64-bit guest address space and
-// every framework. This is the CPU foundation for that work: a second
-// dynarmic frontend (A64) that lives beside the ARMv6/ARMv7 one above, so the
-// rest of the emulator can be grown onto a working 64-bit core.
+// every framework. This is the CPU core for that work: a second dynarmic
+// frontend (A64) that lives beside the ARMv6/ARMv7 one above.
 //
-// For now the A64 core runs against a flat, identity-mapped guest memory
-// region supplied by the caller (base pointer + size), and every memory
-// access goes through the callbacks below (no page table or fastmem yet).
-// Wiring it to the main emulator's `Mem`, the loader and HLE dispatch is a
-// later phase; keeping it self-contained lets it be unit-tested in isolation.
+// Like the A32 path, guest memory lives on the Rust side: accesses go through
+// the touchHLE_cpu64_* callbacks into the main crate's Mem64 (src/mem64.rs,
+// src/cpu64.rs). A page-table / fastmem fast path, as the A32 wrapper gained,
+// is a later performance phase; correctness first.
 namespace a64 {
 
 using VAddr = std::uint64_t;
 using Vector = Dynarmic::A64::Vector;
+
+// Memory callbacks defined in Rust (main crate). A read sets *error to true on
+// a bad access; a write returns true on a bad access. touchHLE_Mem is declared
+// by the A32 extern "C" block in the enclosing namespace.
+extern "C" {
+std::uint8_t touchHLE_cpu64_read_u8(touchHLE_Mem *mem, VAddr addr, bool *error);
+std::uint16_t touchHLE_cpu64_read_u16(touchHLE_Mem *mem, VAddr addr,
+                                      bool *error);
+std::uint32_t touchHLE_cpu64_read_u32(touchHLE_Mem *mem, VAddr addr,
+                                      bool *error);
+std::uint64_t touchHLE_cpu64_read_u64(touchHLE_Mem *mem, VAddr addr,
+                                      bool *error);
+bool touchHLE_cpu64_write_u8(touchHLE_Mem *mem, VAddr addr, std::uint8_t value);
+bool touchHLE_cpu64_write_u16(touchHLE_Mem *mem, VAddr addr,
+                              std::uint16_t value);
+bool touchHLE_cpu64_write_u32(touchHLE_Mem *mem, VAddr addr,
+                              std::uint32_t value);
+bool touchHLE_cpu64_write_u64(touchHLE_Mem *mem, VAddr addr,
+                              std::uint64_t value);
+}
 
 const auto HaltReasonSvc = Dynarmic::HaltReason::UserDefined1;
 const auto HaltReasonUndefinedInstruction = Dynarmic::HaltReason::UserDefined2;
@@ -728,97 +746,125 @@ const auto HaltReasonBreakpoint = Dynarmic::HaltReason::UserDefined3;
 class EnvironmentA64 final : public Dynarmic::A64::UserCallbacks {
 public:
   Dynarmic::A64::Jit *cpu = nullptr;
-  std::uint8_t *mem_base = nullptr;
-  std::uint64_t mem_size = 0;
+  touchHLE_Mem *mem = nullptr;
   std::uint64_t ticks_remaining = 0;
-  // Emulated counter-timer physical count. Monotonically increased as ticks
-  // are consumed so guest reads of CNTPCT_EL0 see time advancing.
+  // Emulated counter-timer physical count, advanced as ticks are consumed.
   std::uint64_t cntpct = 0;
   std::uint32_t halting_svc = 0;
-  // Start address of the instruction that most recently raised an
-  // undefined-instruction / breakpoint exception; see the ARMv7 Environment
-  // for why the register file alone cannot recover it.
+  // Start address of the instruction that last raised an undefined-instruction
+  // / breakpoint exception; see the ARMv7 Environment for why.
   VAddr last_exception_pc = 0;
 
 private:
-  // Flat, bounds-checked access into the guest region. An access that would
-  // fall outside [0, mem_size) halts the core with a memory abort (reads
-  // return zero), mirroring how the ARMv7 path reports a bad access.
-  bool in_bounds(VAddr vaddr, std::uint64_t size) const {
-    return vaddr <= mem_size && size <= mem_size - vaddr;
-  }
-  template <typename T> T read(VAddr vaddr) {
-    if (!in_bounds(vaddr, sizeof(T))) {
-      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
-      return T{};
-    }
-    T value;
-    std::memcpy(&value, mem_base + vaddr, sizeof(T));
-    return value;
-  }
-  template <typename T> void write(VAddr vaddr, T value) {
-    if (!in_bounds(vaddr, sizeof(T))) {
-      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
-      return;
-    }
-    std::memcpy(mem_base + vaddr, &value, sizeof(T));
-  }
-
   std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override {
-    if (!in_bounds(vaddr, 4)) {
+    bool error;
+    auto value = touchHLE_cpu64_read_u32(mem, vaddr, &error);
+    if (error) {
       return std::nullopt;
     }
-    std::uint32_t value;
-    std::memcpy(&value, mem_base + vaddr, 4);
     return value;
   }
 
   std::uint8_t MemoryRead8(VAddr vaddr) override {
-    return read<std::uint8_t>(vaddr);
+    bool error;
+    auto value = touchHLE_cpu64_read_u8(mem, vaddr, &error);
+    if (error)
+      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+    return value;
   }
   std::uint16_t MemoryRead16(VAddr vaddr) override {
-    return read<std::uint16_t>(vaddr);
+    bool error;
+    auto value = touchHLE_cpu64_read_u16(mem, vaddr, &error);
+    if (error)
+      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+    return value;
   }
   std::uint32_t MemoryRead32(VAddr vaddr) override {
-    return read<std::uint32_t>(vaddr);
+    bool error;
+    auto value = touchHLE_cpu64_read_u32(mem, vaddr, &error);
+    if (error)
+      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+    return value;
   }
   std::uint64_t MemoryRead64(VAddr vaddr) override {
-    return read<std::uint64_t>(vaddr);
+    bool error;
+    auto value = touchHLE_cpu64_read_u64(mem, vaddr, &error);
+    if (error)
+      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+    return value;
   }
   Vector MemoryRead128(VAddr vaddr) override {
-    Vector v{};
-    if (!in_bounds(vaddr, 16)) {
-      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
-      return v;
-    }
-    std::memcpy(v.data(), mem_base + vaddr, 16);
-    return v;
+    // No 128-bit callback: read two 64-bit halves, low then high.
+    return Vector{MemoryRead64(vaddr), MemoryRead64(vaddr + 8)};
   }
 
   void MemoryWrite8(VAddr vaddr, std::uint8_t value) override {
-    write(vaddr, value);
+    if (touchHLE_cpu64_write_u8(mem, vaddr, value))
+      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
   }
   void MemoryWrite16(VAddr vaddr, std::uint16_t value) override {
-    write(vaddr, value);
+    if (touchHLE_cpu64_write_u16(mem, vaddr, value))
+      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
   }
   void MemoryWrite32(VAddr vaddr, std::uint32_t value) override {
-    write(vaddr, value);
+    if (touchHLE_cpu64_write_u32(mem, vaddr, value))
+      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
   }
   void MemoryWrite64(VAddr vaddr, std::uint64_t value) override {
-    write(vaddr, value);
+    if (touchHLE_cpu64_write_u64(mem, vaddr, value))
+      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
   }
   void MemoryWrite128(VAddr vaddr, Vector value) override {
-    if (!in_bounds(vaddr, 16)) {
-      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
-      return;
-    }
-    std::memcpy(mem_base + vaddr, value.data(), 16);
+    MemoryWrite64(vaddr, value[0]);
+    MemoryWrite64(vaddr + 8, value[1]);
+  }
+
+  // Exclusive stores: on this single emulated core guest threads are
+  // serialized (one Jit runs at a time, cooperatively switched), so a
+  // read-compare-write is a correct compare-and-swap. dynarmic's exclusive
+  // monitor still validates the LDXR/STXR reservation. This matches the A32
+  // wrapper's fallback; a host atomic is a later optimization.
+  bool MemoryWriteExclusive8(VAddr addr, std::uint8_t value,
+                             std::uint8_t expected) override {
+    if (MemoryRead8(addr) != expected)
+      return false;
+    MemoryWrite8(addr, value);
+    return true;
+  }
+  bool MemoryWriteExclusive16(VAddr addr, std::uint16_t value,
+                              std::uint16_t expected) override {
+    if (MemoryRead16(addr) != expected)
+      return false;
+    MemoryWrite16(addr, value);
+    return true;
+  }
+  bool MemoryWriteExclusive32(VAddr addr, std::uint32_t value,
+                              std::uint32_t expected) override {
+    if (MemoryRead32(addr) != expected)
+      return false;
+    MemoryWrite32(addr, value);
+    return true;
+  }
+  bool MemoryWriteExclusive64(VAddr addr, std::uint64_t value,
+                              std::uint64_t expected) override {
+    if (MemoryRead64(addr) != expected)
+      return false;
+    MemoryWrite64(addr, value);
+    return true;
+  }
+  bool MemoryWriteExclusive128(VAddr addr, Vector value,
+                               Vector expected) override {
+    if (MemoryRead64(addr) != expected[0] ||
+        MemoryRead64(addr + 8) != expected[1])
+      return false;
+    MemoryWrite64(addr, value[0]);
+    MemoryWrite64(addr + 8, value[1]);
+    return true;
   }
 
   void InterpreterFallback(VAddr pc, size_t) override {
-    // There is no interpreter wired up: dynarmic only asks for one when it
-    // cannot JIT an instruction. Surface that as an undefined instruction so
-    // the caller can diagnose and recover, rather than aborting the host.
+    // No interpreter is wired up: dynarmic only asks for one when it cannot
+    // JIT an instruction. Surface that as an undefined instruction.
     last_exception_pc = pc;
     cpu->HaltExecution(HaltReasonUndefinedInstruction);
   }
@@ -830,7 +876,6 @@ private:
     using E = Dynarmic::A64::Exception;
     switch (exception) {
     case E::NoExecuteFault:
-      // MemoryReadCode returned nullopt.
       cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
       break;
     case E::Breakpoint:
@@ -842,13 +887,11 @@ private:
     case E::SendEvent:
     case E::SendEventLocal:
     case E::Yield:
-      // Hint instructions (WFI/WFE/SEV/SEVL/YIELD): no-ops or low-power hints.
-      // dynarmic has already advanced the PC, so just continue.
+      // Hint instructions: no-ops; PC already advanced, so continue.
       break;
     default:
       // UnallocatedEncoding / ReservedValue / UnpredictableInstruction / any
-      // future value: treat like an undefined instruction so the caller can
-      // diagnose and recover instead of taking down the host process.
+      // future value: treat like an undefined instruction.
       last_exception_pc = pc;
       cpu->HaltExecution(HaltReasonUndefinedInstruction);
       break;
@@ -873,17 +916,14 @@ class DynarmicWrapperA64 {
   std::unique_ptr<Dynarmic::ExclusiveMonitor> mon;
 
 public:
-  DynarmicWrapperA64(void *mem_base, std::uint64_t mem_size) {
-    env.mem_base = reinterpret_cast<std::uint8_t *>(mem_base);
-    env.mem_size = mem_size;
+  DynarmicWrapperA64() {
     Dynarmic::A64::UserConfig user_config;
     user_config.callbacks = &env;
     mon = std::make_unique<Dynarmic::ExclusiveMonitor>(1);
     user_config.global_monitor = mon.get();
     // Match the ARMv7 path's "unsafe" FP/codegen optimizations; the accuracy
     // differences are limited to FP edge cases no game depends on. The
-    // exclusive monitor is left enabled (Unsafe_IgnoreGlobalMonitor off) so
-    // guest atomics stay correct across threads.
+    // exclusive monitor stays enabled so guest atomics stay correct.
     user_config.unsafe_optimizations = true;
     user_config.optimizations =
         user_config.optimizations |
@@ -925,7 +965,8 @@ public:
     cpu->InvalidateCacheRange(start, size);
   }
 
-  std::int32_t run_or_step(std::uint64_t *ticks) {
+  std::int32_t run_or_step(touchHLE_Mem *mem, std::uint64_t *ticks) {
+    env.mem = mem;
     Dynarmic::HaltReason hr;
     if (ticks) {
       env.ticks_remaining = *ticks;
@@ -948,6 +989,7 @@ public:
       printf("unhandled A64 halt reason %u\n", unsigned(hr));
       abort();
     }
+    env.mem = nullptr;
     if (ticks) {
       *ticks = env.ticks_remaining;
     }
@@ -959,9 +1001,8 @@ public:
 
 extern "C" {
 
-a64::DynarmicWrapperA64 *touchHLE_DynarmicA64_new(void *mem_base,
-                                                  std::uint64_t mem_size) {
-  return new a64::DynarmicWrapperA64(mem_base, mem_size);
+a64::DynarmicWrapperA64 *touchHLE_DynarmicA64_new() {
+  return new a64::DynarmicWrapperA64();
 }
 void touchHLE_DynarmicA64_delete(a64::DynarmicWrapperA64 *cpu) { delete cpu; }
 
@@ -1026,14 +1067,14 @@ void touchHLE_DynarmicA64_invalidate_cache_range(a64::DynarmicWrapperA64 *cpu,
   cpu->invalidate_cache_range(start, size);
 }
 std::int32_t touchHLE_DynarmicA64_run_or_step(a64::DynarmicWrapperA64 *cpu,
+                                              touchHLE_Mem *mem,
                                               std::uint64_t *ticks) {
-  // As in the ARMv7 path: dynarmic reports code it cannot compile by throwing
-  // (mcl's assert throws rather than terminating). Catch it here so a bogus
-  // guest jump surfaces as an UndefinedInstruction the caller can diagnose,
-  // instead of unwinding through the C FFI boundary and taking down the host.
+  // As in the ARMv7 path: catch anything dynarmic throws while compiling
+  // guest code so a bogus jump surfaces as an UndefinedInstruction instead of
+  // unwinding across the C FFI boundary.
   static std::atomic_bool reported = false;
   try {
-    return cpu->run_or_step(ticks);
+    return cpu->run_or_step(mem, ticks);
   } catch (const std::exception &e) {
     if (!reported.exchange(true)) {
       std::fprintf(stderr,
@@ -1042,16 +1083,15 @@ std::int32_t touchHLE_DynarmicA64_run_or_step(a64::DynarmicWrapperA64 *cpu,
                    e.what());
       std::fflush(stderr);
     }
-    return -3; // UndefinedInstruction
+    return -3;
   } catch (...) {
     if (!reported.exchange(true)) {
       std::fprintf(stderr, "touchHLE: dynarmic (A64) raised an unknown "
                            "exception while compiling guest code\n");
       std::fflush(stderr);
     }
-    return -3; // UndefinedInstruction
+    return -3;
   }
 }
 }
-
 } // namespace touchHLE::cpu
