@@ -48,6 +48,7 @@ mod gles;
 mod image;
 mod libc;
 mod mach_o;
+pub mod mach_o64;
 mod matrix;
 mod mem;
 pub mod mem64;

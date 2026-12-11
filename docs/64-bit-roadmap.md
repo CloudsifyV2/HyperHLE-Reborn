@@ -63,14 +63,23 @@ yet connected to anything else.
   generic guest-pointer width so `abi`/`Ptr` can describe 64-bit pointers
   without flipping the 32-bit `GuestUSize`.
 
-### Phase 3 — Mach-O loader and dyld
+### Phase 3 — Mach-O loader and dyld (done: static image loading)
 
-- Load 64-bit Mach-O (`MH_MAGIC_64`, `LC_SEGMENT_64`, 64-bit `nlist`),
-  selecting the `arm64` slice from a fat binary.
-- Modern binaries use `LC_DYLD_CHAINED_FIXUPS` (and `LC_DYLD_EXPORTS_TRIE`)
-  rather than classic rebase/bind opcodes; implement chained-fixup walking.
-- System frameworks live in the dyld shared cache, not as standalone dylibs;
-  decide between HLE stubs (as today) and cache parsing.
+- Done: `src/mach_o64.rs` parses an `arm64` `MH_EXECUTE` Mach-O (thin or the
+  `arm64` slice of a fat binary), maps every loadable `LC_SEGMENT_64` into
+  [`Mem64`] with the file bytes copied and the tail zero-filled, skips
+  `__PAGEZERO`/guard and zero-`vmsize` segments, and resolves the entry
+  point from `LC_MAIN` (`entryoff` relative to the slid `__TEXT` base) or an
+  old-style arm64 `LC_UNIXTHREAD` PC. A total-mapped budget guards against a
+  corrupt `vmsize`. A real binary's entry code now executes end-to-end on
+  [`Cpu64`] (unit-tested with a synthetic image). The loader records the
+  linked dylibs, dylinker, and whether chained fixups / dyld info are
+  present, for the linking work below. No dynamic linking happens yet.
+- Next: modern binaries use `LC_DYLD_CHAINED_FIXUPS` (and
+  `LC_DYLD_EXPORTS_TRIE`) rather than classic rebase/bind opcodes; implement
+  chained-fixup walking. ASLR slide is plumbed through but still passed as 0.
+- Next: system frameworks live in the dyld shared cache, not as standalone
+  dylibs; decide between HLE stubs (as today) and cache parsing.
 
 ### Phase 4 — Objective-C runtime (64-bit)
 

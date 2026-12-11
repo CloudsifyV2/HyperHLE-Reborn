@@ -52,11 +52,13 @@ pub struct Mem64 {
     next_alloc: u64,
 }
 
-/// Default base for [`Mem64::alloc`]. Picked well above where a Mach-O image
-/// and its slide sit, and clear of the low guarded pages, so allocations do
-/// not collide with mapped segments. This is a placeholder for the foundation;
-/// the loader will own the real memory map.
-const ALLOC_BASE: u64 = 0x1_0000_0000; // 4 GiB
+/// Default base for [`Mem64::alloc`]. An arm64 iOS executable maps its
+/// `__TEXT` segment at 4 GiB (0x1_0000_0000) and the image plus its ASLR
+/// slide can extend some way past that, so the bump allocator starts well
+/// above the image at 64 GiB, clear of the low guarded pages, so its
+/// allocations never collide with mapped segments. The loader owns the real
+/// memory map; this is just where anonymous allocations begin.
+const ALLOC_BASE: u64 = 0x10_0000_0000; // 64 GiB
 
 impl Mem64 {
     /// Create an address space whose first `null_pages` pages are permanently
