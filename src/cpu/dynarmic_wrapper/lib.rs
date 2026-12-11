@@ -403,4 +403,73 @@ mod tests {
         assert_eq!(reason, A64StopReason::UndefinedInstruction);
         assert_eq!(cpu.last_exception_pc(), 0);
     }
+
+    #[test]
+    fn a64_runs_a_conditional_loop() {
+        let mut cpu = Cpu64::new(0x10000);
+        // Count a loop body three times:
+        //   MOVZ X0, #3 ; MOVZ X1, #0
+        // loop (addr 0x8):
+        //   ADD  X1, X1, #1 ; SUBS X0, X0, #1 ; B.NE loop
+        //   SVC  #0
+        load_program(
+            &mut cpu,
+            &[
+                0xD2800000 | (3 << 5), // MOVZ X0, #3
+                0xD2800000 | 1,        // MOVZ X1, #0
+                0x91000421,            // ADD  X1, X1, #1
+                0xF1000400,            // SUBS X0, X0, #1
+                0x54FFFFC1,            // B.NE loop (-8)
+                0xD4000001,            // SVC  #0
+            ],
+        );
+        cpu.set_pc(0);
+        let (reason, _ticks) = cpu.run(1000);
+        assert_eq!(reason, A64StopReason::Svc(0));
+        assert_eq!(cpu.reg(1), 3); // body ran three times
+        assert_eq!(cpu.reg(0), 0); // counter reached zero
+    }
+
+    #[test]
+    fn a64_calls_a_subroutine_with_link_register() {
+        let mut cpu = Cpu64::new(0x10000);
+        //   MOVZ X0, #0 ; BL func ; SVC #0
+        // func (addr 0xC):
+        //   MOVZ X0, #0x55 ; RET
+        load_program(
+            &mut cpu,
+            &[
+                0xD2800000,            // MOVZ X0, #0
+                0x94000002,            // BL func (+2 instructions)
+                0xD4000001,            // SVC #0
+                0xD2800000 | (0x55 << 5), // MOVZ X0, #0x55
+                0xD65F03C0,            // RET (to X30)
+            ],
+        );
+        cpu.set_sp(0x2000);
+        cpu.set_pc(0);
+        let (reason, _ticks) = cpu.run(1000);
+        assert_eq!(reason, A64StopReason::Svc(0));
+        assert_eq!(cpu.reg(0), 0x55); // subroutine ran and returned
+        assert_eq!(cpu.reg(30), 8); // BL left LR pointing at the instr after it
+    }
+
+    #[test]
+    fn a64_register_and_sp_round_trip() {
+        let mut cpu = Cpu64::new(0x1000);
+        cpu.set_reg(5, 0xDEAD_BEEF_CAFE_F00D);
+        cpu.set_sp(0x0000_0007_FFFF_FFF0);
+        assert_eq!(cpu.reg(5), 0xDEAD_BEEF_CAFE_F00D);
+        assert_eq!(cpu.sp(), 0x0000_0007_FFFF_FFF0);
+    }
+
+    #[test]
+    fn a64_vector_register_round_trip() {
+        let mut cpu = Cpu64::new(0x1000);
+        cpu.set_vector(3, [0x0011_2233_4455_6677, 0x8899_AABB_CCDD_EEFF]);
+        assert_eq!(
+            cpu.vector(3),
+            [0x0011_2233_4455_6677, 0x8899_AABB_CCDD_EEFF]
+        );
+    }
 }
