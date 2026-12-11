@@ -39,6 +39,7 @@ pub mod cpu64;
 mod crash_handler;
 mod debug;
 mod dyld;
+pub mod dyld64;
 mod environment;
 pub mod font;
 mod frameworks;

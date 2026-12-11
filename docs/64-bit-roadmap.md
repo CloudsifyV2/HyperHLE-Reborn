@@ -75,9 +75,19 @@ yet connected to anything else.
   [`Cpu64`] (unit-tested with a synthetic image). The loader records the
   linked dylibs, dylinker, and whether chained fixups / dyld info are
   present, for the linking work below. No dynamic linking happens yet.
-- Next: modern binaries use `LC_DYLD_CHAINED_FIXUPS` (and
-  `LC_DYLD_EXPORTS_TRIE`) rather than classic rebase/bind opcodes; implement
-  chained-fixup walking. ASLR slide is plumbed through but still passed as 0.
+- Done: `src/dyld64.rs` walks `LC_DYLD_CHAINED_FIXUPS` — the chained-fixup
+  format modern arm64 binaries use instead of classic rebase/bind opcodes.
+  It applies rebases in place (adding the slide, for pointer formats
+  `DYLD_CHAINED_PTR_64` and `DYLD_CHAINED_PTR_64_OFFSET`) and collects the
+  binds (imported symbol name, library ordinal, addend) for symbol
+  resolution. The loader runs it after mapping and exposes the binds on
+  `MachO64`. Unit-tested on synthetic blobs and end-to-end through the
+  loader. arm64e (pointer authentication) is rejected for now.
+- Next: resolve each collected bind to a host-function stub. This needs the
+  64-bit analogue of `dyld.rs`'s host-call dispatch: a 64-bit `GuestFunction`
+  and an A64 `SVC`-based trampoline (`Cpu64` already surfaces `SVC`). Then
+  the classic `LC_DYLD_INFO` rebase/bind opcodes for older 64-bit binaries,
+  and `LC_DYLD_EXPORTS_TRIE`. ASLR slide is plumbed through but passed as 0.
 - Next: system frameworks live in the dyld shared cache, not as standalone
   dylibs; decide between HLE stubs (as today) and cache parsing.
 
