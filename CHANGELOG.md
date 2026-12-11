@@ -323,6 +323,10 @@ Two fixes after the round-4 build. The menu's build tag had not moved off `PADS 
 
 - The user-facing touchHLE names now read HyperHLE. The log prefix (`touchHLE::gles` → `HyperHLE::gles`), the console banner and usage line, the crash/terminal messages and the log file all carry the new name, and the app folder, options file, sandbox, SQLite dir, picker settings, last-app file and default wallpaper moved from their `touchHLE_` names to `HyperHLE_` ones — with existing user data copied forward automatically on first launch (nothing is overwritten or merged; the legacy paths are kept in place alongside the new ones). `TOUCHHLE_*` environment variables stay as-is. (@arena-agent)
 
+Other:
+
+- Groundwork has begun for running 64-bit (arm64) iOS apps. Every iOS app built for iOS 7 and later ships an arm64 slice, and from iOS 11 that is the only slice, so these apps cannot run on the ARMv6/ARMv7 core today (and the loader still rejects a pure-64-bit binary with a clear word-size error). This first step is the CPU foundation: the dynarmic wrapper now builds dynarmic's AArch64 (A64) frontend alongside the existing ARMv6/ARMv7 (A32) one, and adds a self-contained 64-bit core (`Cpu64`) with the full register file (X0–X30, SP, PC, V0–V31, PSTATE, FPCR/FPSR), SVC and exception/undefined-instruction plumbing, and a flat guest memory, all exercised by unit tests. Nothing about running existing 32-bit apps changes — the A32 path is untouched, and the new core is not yet wired to the Mach-O loader, the 64-bit address space, the Objective-C runtime or the frameworks, which are the later phases needed before any 64-bit app can launch. See `docs/64-bit-roadmap.md`. (@arena-agent)
+
 ## v0.2.3 (2026-01-02)
 
 Compatibility:

@@ -46,7 +46,10 @@ fn main() {
 
     let mut build = cmake::Config::new(&dynarmic_dir);
     let cmake_profile = build.get_profile().to_owned();
-    build.define("DYNARMIC_FRONTENDS", "A32"); // We don't need 64-bit
+    // Build both frontends: the ARMv6/ARMv7 (A32) one that runs 32-bit
+    // iPhone OS apps, and the AArch64 (A64) one that is the CPU foundation for
+    // running 64-bit (arm64) iOS apps. See the A64 section in lib.cpp.
+    build.define("DYNARMIC_FRONTENDS", "A32;A64");
     build.define("DYNARMIC_WARNINGS_AS_ERRORS", "OFF");
     build.define("DYNARMIC_TESTS", "OFF");
     build.define("DYNARMIC_USE_BUNDLED_EXTERNALS", "ON");

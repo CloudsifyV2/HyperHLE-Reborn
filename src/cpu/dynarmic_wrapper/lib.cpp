@@ -14,6 +14,8 @@
 #include "dynarmic/interface/A32/a32.h"
 #include "dynarmic/interface/A32/config.h"
 #include "dynarmic/interface/A32/coprocessor.h"
+#include "dynarmic/interface/A64/a64.h"
+#include "dynarmic/interface/A64/config.h"
 #include "dynarmic/interface/exclusive_monitor.h"
 #include "dynarmic/ir/basic_block.h"
 
@@ -691,6 +693,360 @@ std::int32_t touchHLE_DynarmicWrapper_run_or_step(DynarmicWrapper *cpu,
       std::fprintf(stderr,
                    "touchHLE: dynarmic raised an unknown exception while "
                    "compiling guest code\n");
+      std::fflush(stderr);
+    }
+    return -3; // UndefinedInstruction
+  }
+}
+}
+
+// ---------------------------------------------------------------------------
+// AArch64 (A64) support.
+//
+// iPhone OS apps up to iOS 6 are 32-bit (ARMv6/ARMv7); every app built for
+// iOS 7 and later ships an arm64 slice, and from iOS 11 onward that is the
+// only slice. Running those binaries is a ground-up effort that spans the
+// Mach-O loader, the Objective-C runtime, a 64-bit guest address space and
+// every framework. This is the CPU foundation for that work: a second
+// dynarmic frontend (A64) that lives beside the ARMv6/ARMv7 one above, so the
+// rest of the emulator can be grown onto a working 64-bit core.
+//
+// For now the A64 core runs against a flat, identity-mapped guest memory
+// region supplied by the caller (base pointer + size), and every memory
+// access goes through the callbacks below (no page table or fastmem yet).
+// Wiring it to the main emulator's `Mem`, the loader and HLE dispatch is a
+// later phase; keeping it self-contained lets it be unit-tested in isolation.
+namespace a64 {
+
+using VAddr = std::uint64_t;
+using Vector = Dynarmic::A64::Vector;
+
+const auto HaltReasonSvc = Dynarmic::HaltReason::UserDefined1;
+const auto HaltReasonUndefinedInstruction = Dynarmic::HaltReason::UserDefined2;
+const auto HaltReasonBreakpoint = Dynarmic::HaltReason::UserDefined3;
+
+class EnvironmentA64 final : public Dynarmic::A64::UserCallbacks {
+public:
+  Dynarmic::A64::Jit *cpu = nullptr;
+  std::uint8_t *mem_base = nullptr;
+  std::uint64_t mem_size = 0;
+  std::uint64_t ticks_remaining = 0;
+  // Emulated counter-timer physical count. Monotonically increased as ticks
+  // are consumed so guest reads of CNTPCT_EL0 see time advancing.
+  std::uint64_t cntpct = 0;
+  std::uint32_t halting_svc = 0;
+  // Start address of the instruction that most recently raised an
+  // undefined-instruction / breakpoint exception; see the ARMv7 Environment
+  // for why the register file alone cannot recover it.
+  VAddr last_exception_pc = 0;
+
+private:
+  // Flat, bounds-checked access into the guest region. An access that would
+  // fall outside [0, mem_size) halts the core with a memory abort (reads
+  // return zero), mirroring how the ARMv7 path reports a bad access.
+  bool in_bounds(VAddr vaddr, std::uint64_t size) const {
+    return vaddr <= mem_size && size <= mem_size - vaddr;
+  }
+  template <typename T> T read(VAddr vaddr) {
+    if (!in_bounds(vaddr, sizeof(T))) {
+      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+      return T{};
+    }
+    T value;
+    std::memcpy(&value, mem_base + vaddr, sizeof(T));
+    return value;
+  }
+  template <typename T> void write(VAddr vaddr, T value) {
+    if (!in_bounds(vaddr, sizeof(T))) {
+      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+      return;
+    }
+    std::memcpy(mem_base + vaddr, &value, sizeof(T));
+  }
+
+  std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override {
+    if (!in_bounds(vaddr, 4)) {
+      return std::nullopt;
+    }
+    std::uint32_t value;
+    std::memcpy(&value, mem_base + vaddr, 4);
+    return value;
+  }
+
+  std::uint8_t MemoryRead8(VAddr vaddr) override {
+    return read<std::uint8_t>(vaddr);
+  }
+  std::uint16_t MemoryRead16(VAddr vaddr) override {
+    return read<std::uint16_t>(vaddr);
+  }
+  std::uint32_t MemoryRead32(VAddr vaddr) override {
+    return read<std::uint32_t>(vaddr);
+  }
+  std::uint64_t MemoryRead64(VAddr vaddr) override {
+    return read<std::uint64_t>(vaddr);
+  }
+  Vector MemoryRead128(VAddr vaddr) override {
+    Vector v{};
+    if (!in_bounds(vaddr, 16)) {
+      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+      return v;
+    }
+    std::memcpy(v.data(), mem_base + vaddr, 16);
+    return v;
+  }
+
+  void MemoryWrite8(VAddr vaddr, std::uint8_t value) override {
+    write(vaddr, value);
+  }
+  void MemoryWrite16(VAddr vaddr, std::uint16_t value) override {
+    write(vaddr, value);
+  }
+  void MemoryWrite32(VAddr vaddr, std::uint32_t value) override {
+    write(vaddr, value);
+  }
+  void MemoryWrite64(VAddr vaddr, std::uint64_t value) override {
+    write(vaddr, value);
+  }
+  void MemoryWrite128(VAddr vaddr, Vector value) override {
+    if (!in_bounds(vaddr, 16)) {
+      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+      return;
+    }
+    std::memcpy(mem_base + vaddr, value.data(), 16);
+  }
+
+  void InterpreterFallback(VAddr pc, size_t) override {
+    // There is no interpreter wired up: dynarmic only asks for one when it
+    // cannot JIT an instruction. Surface that as an undefined instruction so
+    // the caller can diagnose and recover, rather than aborting the host.
+    last_exception_pc = pc;
+    cpu->HaltExecution(HaltReasonUndefinedInstruction);
+  }
+  void CallSVC(std::uint32_t svc) override {
+    halting_svc = svc;
+    cpu->HaltExecution(HaltReasonSvc);
+  }
+  void ExceptionRaised(VAddr pc, Dynarmic::A64::Exception exception) override {
+    using E = Dynarmic::A64::Exception;
+    switch (exception) {
+    case E::NoExecuteFault:
+      // MemoryReadCode returned nullopt.
+      cpu->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+      break;
+    case E::Breakpoint:
+      last_exception_pc = pc;
+      cpu->HaltExecution(HaltReasonBreakpoint);
+      break;
+    case E::WaitForInterrupt:
+    case E::WaitForEvent:
+    case E::SendEvent:
+    case E::SendEventLocal:
+    case E::Yield:
+      // Hint instructions (WFI/WFE/SEV/SEVL/YIELD): no-ops or low-power hints.
+      // dynarmic has already advanced the PC, so just continue.
+      break;
+    default:
+      // UnallocatedEncoding / ReservedValue / UnpredictableInstruction / any
+      // future value: treat like an undefined instruction so the caller can
+      // diagnose and recover instead of taking down the host process.
+      last_exception_pc = pc;
+      cpu->HaltExecution(HaltReasonUndefinedInstruction);
+      break;
+    }
+  }
+
+  void AddTicks(std::uint64_t ticks) override {
+    cntpct += ticks;
+    if (ticks > ticks_remaining) {
+      ticks_remaining = 0;
+      return;
+    }
+    ticks_remaining -= ticks;
+  }
+  std::uint64_t GetTicksRemaining() override { return ticks_remaining; }
+  std::uint64_t GetCNTPCT() override { return cntpct; }
+};
+
+class DynarmicWrapperA64 {
+  EnvironmentA64 env;
+  std::unique_ptr<Dynarmic::A64::Jit> cpu;
+  std::unique_ptr<Dynarmic::ExclusiveMonitor> mon;
+
+public:
+  DynarmicWrapperA64(void *mem_base, std::uint64_t mem_size) {
+    env.mem_base = reinterpret_cast<std::uint8_t *>(mem_base);
+    env.mem_size = mem_size;
+    Dynarmic::A64::UserConfig user_config;
+    user_config.callbacks = &env;
+    mon = std::make_unique<Dynarmic::ExclusiveMonitor>(1);
+    user_config.global_monitor = mon.get();
+    // Match the ARMv7 path's "unsafe" FP/codegen optimizations; the accuracy
+    // differences are limited to FP edge cases no game depends on. The
+    // exclusive monitor is left enabled (Unsafe_IgnoreGlobalMonitor off) so
+    // guest atomics stay correct across threads.
+    user_config.unsafe_optimizations = true;
+    user_config.optimizations =
+        user_config.optimizations |
+        Dynarmic::OptimizationFlag::Unsafe_UnfuseFMA |
+        Dynarmic::OptimizationFlag::Unsafe_ReducedErrorFP |
+        Dynarmic::OptimizationFlag::Unsafe_InaccurateNaN |
+        Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue;
+    cpu = std::make_unique<Dynarmic::A64::Jit>(user_config);
+    env.cpu = cpu.get();
+  }
+
+  std::uint64_t get_register(size_t index) const {
+    return cpu->GetRegister(index);
+  }
+  void set_register(size_t index, std::uint64_t value) {
+    cpu->SetRegister(index, value);
+  }
+  std::uint64_t get_sp() const { return cpu->GetSP(); }
+  void set_sp(std::uint64_t value) { cpu->SetSP(value); }
+  std::uint64_t get_pc() const { return cpu->GetPC(); }
+  void set_pc(std::uint64_t value) { cpu->SetPC(value); }
+  void get_vector(size_t index, std::uint64_t *out) const {
+    Vector v = cpu->GetVector(index);
+    out[0] = v[0];
+    out[1] = v[1];
+  }
+  void set_vector(size_t index, const std::uint64_t *in) {
+    cpu->SetVector(index, Vector{in[0], in[1]});
+  }
+  std::uint32_t get_pstate() const { return cpu->GetPstate(); }
+  void set_pstate(std::uint32_t value) { cpu->SetPstate(value); }
+  std::uint32_t get_fpcr() const { return cpu->GetFpcr(); }
+  void set_fpcr(std::uint32_t value) { cpu->SetFpcr(value); }
+  std::uint32_t get_fpsr() const { return cpu->GetFpsr(); }
+  void set_fpsr(std::uint32_t value) { cpu->SetFpsr(value); }
+  std::uint64_t last_exception_pc() const { return env.last_exception_pc; }
+
+  void invalidate_cache_range(std::uint64_t start, std::uint64_t size) {
+    cpu->InvalidateCacheRange(start, size);
+  }
+
+  std::int32_t run_or_step(std::uint64_t *ticks) {
+    Dynarmic::HaltReason hr;
+    if (ticks) {
+      env.ticks_remaining = *ticks;
+      hr = cpu->Run();
+    } else {
+      hr = cpu->Step();
+    }
+    std::int32_t res;
+    if ((!hr && ticks) || (hr == Dynarmic::HaltReason::Step && !ticks)) {
+      res = -1;
+    } else if (Dynarmic::Has(hr, Dynarmic::HaltReason::MemoryAbort)) {
+      res = -2;
+    } else if (Dynarmic::Has(hr, HaltReasonUndefinedInstruction)) {
+      res = -3;
+    } else if (Dynarmic::Has(hr, HaltReasonBreakpoint)) {
+      res = -4;
+    } else if (Dynarmic::Has(hr, HaltReasonSvc)) {
+      res = std::int32_t(env.halting_svc);
+    } else {
+      printf("unhandled A64 halt reason %u\n", unsigned(hr));
+      abort();
+    }
+    if (ticks) {
+      *ticks = env.ticks_remaining;
+    }
+    return res;
+  }
+};
+
+} // namespace a64
+
+extern "C" {
+
+a64::DynarmicWrapperA64 *touchHLE_DynarmicA64_new(void *mem_base,
+                                                  std::uint64_t mem_size) {
+  return new a64::DynarmicWrapperA64(mem_base, mem_size);
+}
+void touchHLE_DynarmicA64_delete(a64::DynarmicWrapperA64 *cpu) { delete cpu; }
+
+std::uint64_t touchHLE_DynarmicA64_get_register(const a64::DynarmicWrapperA64 *cpu,
+                                                size_t index) {
+  return cpu->get_register(index);
+}
+void touchHLE_DynarmicA64_set_register(a64::DynarmicWrapperA64 *cpu,
+                                       size_t index, std::uint64_t value) {
+  cpu->set_register(index, value);
+}
+std::uint64_t touchHLE_DynarmicA64_get_sp(const a64::DynarmicWrapperA64 *cpu) {
+  return cpu->get_sp();
+}
+void touchHLE_DynarmicA64_set_sp(a64::DynarmicWrapperA64 *cpu,
+                                 std::uint64_t value) {
+  cpu->set_sp(value);
+}
+std::uint64_t touchHLE_DynarmicA64_get_pc(const a64::DynarmicWrapperA64 *cpu) {
+  return cpu->get_pc();
+}
+void touchHLE_DynarmicA64_set_pc(a64::DynarmicWrapperA64 *cpu,
+                                 std::uint64_t value) {
+  cpu->set_pc(value);
+}
+void touchHLE_DynarmicA64_get_vector(const a64::DynarmicWrapperA64 *cpu,
+                                     size_t index, std::uint64_t *out) {
+  cpu->get_vector(index, out);
+}
+void touchHLE_DynarmicA64_set_vector(a64::DynarmicWrapperA64 *cpu, size_t index,
+                                     const std::uint64_t *in) {
+  cpu->set_vector(index, in);
+}
+std::uint32_t touchHLE_DynarmicA64_get_pstate(const a64::DynarmicWrapperA64 *cpu) {
+  return cpu->get_pstate();
+}
+void touchHLE_DynarmicA64_set_pstate(a64::DynarmicWrapperA64 *cpu,
+                                     std::uint32_t value) {
+  cpu->set_pstate(value);
+}
+std::uint32_t touchHLE_DynarmicA64_get_fpcr(const a64::DynarmicWrapperA64 *cpu) {
+  return cpu->get_fpcr();
+}
+void touchHLE_DynarmicA64_set_fpcr(a64::DynarmicWrapperA64 *cpu,
+                                   std::uint32_t value) {
+  cpu->set_fpcr(value);
+}
+std::uint32_t touchHLE_DynarmicA64_get_fpsr(const a64::DynarmicWrapperA64 *cpu) {
+  return cpu->get_fpsr();
+}
+void touchHLE_DynarmicA64_set_fpsr(a64::DynarmicWrapperA64 *cpu,
+                                   std::uint32_t value) {
+  cpu->set_fpsr(value);
+}
+std::uint64_t
+touchHLE_DynarmicA64_last_exception_pc(const a64::DynarmicWrapperA64 *cpu) {
+  return cpu->last_exception_pc();
+}
+void touchHLE_DynarmicA64_invalidate_cache_range(a64::DynarmicWrapperA64 *cpu,
+                                                 std::uint64_t start,
+                                                 std::uint64_t size) {
+  cpu->invalidate_cache_range(start, size);
+}
+std::int32_t touchHLE_DynarmicA64_run_or_step(a64::DynarmicWrapperA64 *cpu,
+                                              std::uint64_t *ticks) {
+  // As in the ARMv7 path: dynarmic reports code it cannot compile by throwing
+  // (mcl's assert throws rather than terminating). Catch it here so a bogus
+  // guest jump surfaces as an UndefinedInstruction the caller can diagnose,
+  // instead of unwinding through the C FFI boundary and taking down the host.
+  static std::atomic_bool reported = false;
+  try {
+    return cpu->run_or_step(ticks);
+  } catch (const std::exception &e) {
+    if (!reported.exchange(true)) {
+      std::fprintf(stderr,
+                   "touchHLE: dynarmic (A64) raised while compiling guest "
+                   "code: %s\n",
+                   e.what());
+      std::fflush(stderr);
+    }
+    return -3; // UndefinedInstruction
+  } catch (...) {
+    if (!reported.exchange(true)) {
+      std::fprintf(stderr, "touchHLE: dynarmic (A64) raised an unknown "
+                           "exception while compiling guest code\n");
       std::fflush(stderr);
     }
     return -3; // UndefinedInstruction
